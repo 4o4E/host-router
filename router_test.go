@@ -1,0 +1,301 @@
+package main
+
+import (
+	"bytes"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func endpoint(t *testing.T) (*net.TCPListener, *net.UDPConn) {
+	t.Helper()
+	tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	check(t, err)
+	t.Cleanup(func() { tcp.Close() })
+	udp, err := net.ListenUDP("udp4", (*net.UDPAddr)(tcp.Addr().(*net.TCPAddr)))
+	check(t, err)
+	t.Cleanup(func() { udp.Close() })
+	return tcp, udp
+}
+
+func start(t *testing.T, cfg *config) (*server, string) {
+	tcp, udp := endpoint(t)
+	s := &server{udp: newUDPRouter(udp)}
+	s.apply(cfg)
+	go s.serveTCP(tcp)
+	go s.udp.serve()
+	return s, tcp.Addr().String()
+}
+
+func request(id byte) []byte {
+	b := []byte{3, 0, 0, 0, 0, 0xe0, 0, 0, 0x44, 0x55, 0}
+	b = append(b, []byte("Cookie: mstshash=sample\r\n")...)
+	b = append(b, 1, 8, 8, 0, 11, 0, 0, 0, 6, 0, 36, 0)
+	b = append(b, bytes.Repeat([]byte{id}, 16)...)
+	b = append(b, make([]byte, 16)...)
+	b[3], b[4] = byte(len(b)), byte(len(b)-5)
+	return b
+}
+
+func syn(id byte) []byte {
+	p := make([]byte, 1232)
+	copy(p, []byte{255, 255, 255, 255, 0, 64, 0x08, 1, 1, 2, 3, 4, 4, 208, 4, 208})
+	copy(p[16:], bytes.Repeat([]byte{id}, 16))
+	return p
+}
+
+func dial(t *testing.T, proto, addr string) net.Conn {
+	t.Helper()
+	c, err := net.DialTimeout(proto, addr, 2*time.Second)
+	check(t, err)
+	t.Cleanup(func() { c.Close() })
+	check(t, c.SetDeadline(time.Now().Add(4*time.Second)))
+	return c
+}
+
+func expect(t *testing.T, c net.Conn, want []byte) {
+	t.Helper()
+	got := make([]byte, len(want))
+	_, err := io.ReadFull(c, got)
+	check(t, err)
+	if !bytes.Equal(got, want) {
+		t.Fatal("wrong payload or route")
+	}
+}
+
+func send(t *testing.T, c net.Conn, p []byte) {
+	t.Helper()
+	_, err := c.Write(p)
+	check(t, err)
+}
+
+func begin(t *testing.T, addr string, id byte) net.Conn {
+	t.Helper()
+	c := dial(t, "tcp", addr)
+	send(t, c, request(id))
+	expect(t, c, []byte{3, 0, 0, 19, 14, 0xd0, 0x44, 0x55, 0, 1, 0, 2, 3, 8, 0, 8, 0, 0, 0})
+	return c
+}
+
+// Split the first handshake message across TLS records on the wire.
+type fragmenter struct {
+	net.Conn
+	first bool
+}
+
+func (c *fragmenter) Write(p []byte) (int, error) {
+	if c.first || len(p) < 20 {
+		return c.Conn.Write(p)
+	}
+	c.first = true
+	n := int(binary.BigEndian.Uint16(p[3:5]))
+	if n <= 10 {
+		return c.Conn.Write(p)
+	}
+	a, b := bytes.Clone(p[:5]), bytes.Clone(p[:5])
+	binary.BigEndian.PutUint16(a[3:], 10)
+	binary.BigEndian.PutUint16(b[3:], uint16(n-10))
+	for _, part := range [][]byte{a, p[5:15], b, p[15:]} {
+		if _, err := c.Conn.Write(part); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+func establish(t *testing.T, addr, name string, id byte, listener *net.TCPListener, cert tls.Certificate) (*tls.Conn, *tls.Conn) {
+	t.Helper()
+	client := tls.Client(&fragmenter{Conn: begin(t, addr, id)}, &tls.Config{ServerName: name, InsecureSkipVerify: true})
+	result := make(chan error, 1)
+	go func() { result <- client.Handshake() }()
+	check(t, listener.SetDeadline(time.Now().Add(3*time.Second)))
+	c, err := listener.Accept()
+	check(t, err)
+	t.Cleanup(func() { c.Close() })
+	check(t, c.SetDeadline(time.Now().Add(4*time.Second)))
+	expect(t, c, request(id))
+	send(t, c, []byte{3, 0, 0, 19, 14, 0xd0, 0x44, 0x55, 0x12, 0x34, 0, 2, 0x1f, 8, 0, 8, 0, 0, 0})
+	server := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{cert}})
+	check(t, server.Handshake())
+	check(t, <-result)
+	send(t, client, []byte(name))
+	expect(t, server, []byte(name))
+	send(t, server, []byte("reply"))
+	expect(t, client, []byte("reply"))
+	return client, server
+}
+
+func datagram(t *testing.T, c net.Conn, dst *net.UDPConn, p []byte) {
+	t.Helper()
+	send(t, c, p)
+	check(t, dst.SetReadDeadline(time.Now().Add(time.Second)))
+	buf := make([]byte, 1500)
+	n, peer, err := dst.ReadFromUDP(buf)
+	check(t, err)
+	if !bytes.Equal(buf[:n], p) {
+		t.Fatal("wrong UDP payload")
+	}
+	_, err = dst.WriteToUDP(p, peer)
+	check(t, err)
+	expect(t, c, p)
+}
+
+func expectNoUDP(t *testing.T, dst *net.UDPConn) {
+	t.Helper()
+	check(t, dst.SetReadDeadline(time.Now().Add(80*time.Millisecond)))
+	if _, _, err := dst.ReadFrom(make([]byte, 1500)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("unexpected backend UDP result: %v", err)
+	}
+}
+
+func TestSameSourceTwoDesktops(t *testing.T) {
+	tmp := httptest.NewTLSServer(nil)
+	cert := tmp.TLS.Certificates[0]
+	tmp.Close()
+	a, au := endpoint(t)
+	b, bu := endpoint(t)
+	s, addr := start(t, &config{Routes: map[string]string{"a.test": a.Addr().String(), "b.test": b.Addr().String()}})
+	c, d := establish(t, addr, "A.test", 1, a, cert)
+	establish(t, addr, "b.test", 2, b, cert)
+	ua, ub := dial(t, "udp", addr), dial(t, "udp", addr)
+	missingID := syn(1)
+	missingID[6] = 0
+	send(t, ua, missingID)
+	send(t, ua, syn(1)[:32])
+	expectNoUDP(t, au)
+	datagram(t, ua, au, syn(1))
+	datagram(t, ub, bu, syn(2))
+	// A second channel and a retransmitted SYN belong to the same desktop.
+	lossy := dial(t, "udp", addr)
+	second := syn(1)
+	second[6] |= 0x02
+	datagram(t, lossy, au, second)
+	datagram(t, ua, au, syn(1))
+	s.apply(&config{Routes: map[string]string{"a.test": b.Addr().String()}})
+	datagram(t, ua, au, []byte("original A"))
+	datagram(t, ub, bu, []byte("original B"))
+	send(t, c, []byte("still A"))
+	expect(t, d, []byte("still A"))
+	c.Close()
+	d.Close()
+	deadline := time.Now().Add(time.Second)
+	for {
+		s.udp.mu.Lock()
+		remaining := len(s.udp.flows)
+		s.udp.mu.Unlock()
+		if remaining == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("stale UDP mapping")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	send(t, ua, []byte("late data"))
+	send(t, lossy, second)
+	expectNoUDP(t, au)
+	establish(t, addr, "a.test", 3, b, cert)
+	datagram(t, ua, bu, syn(3))
+	datagram(t, ub, bu, []byte("still B"))
+}
+
+func TestRejectBeforeBackend(t *testing.T) {
+	tcp, udp := endpoint(t)
+	_, addr := start(t, &config{Routes: map[string]string{"a.test": tcp.Addr().String()}})
+	for _, name := range []string{"127.0.0.1", "unknown.test", ""} {
+		c := tls.Client(begin(t, addr, 1), &tls.Config{ServerName: name, InsecureSkipVerify: true})
+		if err := c.Handshake(); !errors.Is(err, io.EOF) {
+			t.Fatalf("SNI %q: %v", name, err)
+		}
+	}
+	c := dial(t, "tcp", addr)
+	send(t, c, []byte{3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 1, 0, 0, 0})
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("SSL only: %v", err)
+	}
+	u := dial(t, "udp", addr)
+	send(t, u, syn(1))
+	send(t, u, []byte("unmapped"))
+	check(t, tcp.SetDeadline(time.Now().Add(80*time.Millisecond)))
+	if conn, err := tcp.Accept(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("backend TCP %v %v", conn, err)
+	}
+	expectNoUDP(t, udp)
+}
+
+func TestBackendNegotiation(t *testing.T) {
+	if got, err := chooseNLA(3); err != nil || got != hybrid {
+		t.Fatal(got, err)
+	}
+	for _, tc := range []struct {
+		name               string
+		kind, flags, value byte
+	}{
+		{"different protocol", 2, 3, hybrid},
+		{"missing graphics capability", 2, 1, hybridEx},
+		{"explicit refusal", 3, 0, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tcp, udp := endpoint(t)
+			_, addr := start(t, &config{Routes: map[string]string{"a.test": tcp.Addr().String()}})
+			client := tls.Client(begin(t, addr, 1), &tls.Config{ServerName: "a.test", InsecureSkipVerify: true})
+			result := make(chan error, 1)
+			go func() { result <- client.Handshake() }()
+			check(t, tcp.SetDeadline(time.Now().Add(time.Second)))
+			backend, err := tcp.Accept()
+			check(t, err)
+			defer backend.Close()
+			check(t, backend.SetDeadline(time.Now().Add(time.Second)))
+			expect(t, backend, request(1))
+			send(t, backend, []byte{3, 0, 0, 19, 14, 0xd0, 0x44, 0x55, 0, 1, 0, tc.kind, tc.flags, 8, 0, tc.value, 0, 0, 0})
+			if n, err := backend.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+				t.Fatalf("expected close before ClientHello, read %d bytes: %v", n, err)
+			}
+			if err := <-result; !errors.Is(err, io.EOF) {
+				t.Fatalf("expected client disconnect, got %v", err)
+			}
+			send(t, dial(t, "udp", addr), syn(1))
+			expectNoUDP(t, udp)
+		})
+	}
+}
+
+func TestConflictingCorrelationIDs(t *testing.T) {
+	_, udp := endpoint(t)
+	router := newUDPRouter(udp)
+	src := udp.LocalAddr().(*net.UDPAddr).AddrPort()
+	key := sessionKey{src.Addr(), correlationID(syn(1)[16:32])}
+	router.register(key, &session{})
+	router.register(key, &session{})
+	if _, err := router.route(src, syn(1)); err == nil {
+		t.Fatal("ambiguous session accepted")
+	}
+}
+
+func TestConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	check(t, os.WriteFile(path, []byte("listen: :3389\nroutes:\n  A.test: 127.0.0.1:3389\nlog:\n  level: debug\n"), 0600))
+	cfg, err := loadConfig(path)
+	check(t, err)
+	if cfg.Routes["a.test"] == "" || cfg.Log.Level != "debug" {
+		t.Fatal(cfg)
+	}
+	check(t, os.WriteFile(path, []byte("listen: :3389\nroutes:\n  A.test: 127.0.0.1:3389\n  a.test: 127.0.0.2:3389\n"), 0600))
+	if _, err = loadConfig(path); err == nil {
+		t.Fatal("duplicate name accepted")
+	}
+}
