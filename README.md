@@ -12,35 +12,50 @@ Linux 原型已通过 FreeRDP 的 NLA 登录和桌面画面测试。Windows 原�
 - **防火墙或安全组**：放行公网到入口机、入口机到目标 Windows 的 TCP 3389 和 UDP 3389。
 - **Docker**：使用端口映射部署时，同时配置 `3389:3389/tcp` 和 `3389:3389/udp`。
 
-## 使用方式
+## Docker Compose 部署
 
-将两个域名解析到同一个入口 IP。按下例填写 `config.yaml`，把示例域名和地址换成自己的。
+将 [compose.yaml](https://raw.githubusercontent.com/4o4E/rdp-sni-router/main/compose.yaml) 和 [config.example.yaml](https://raw.githubusercontent.com/4o4E/rdp-sni-router/main/config.example.yaml) 下载到同一目录。在该目录执行以下命令，创建首次部署的配置。
+
+```sh
+mkdir -p config
+cp -i config.example.yaml config/config.yaml
+```
+
+编辑 `config/config.yaml`，将域名和 Windows 内网地址换成自己的。所有域名都要解析到入口 IP。确保容器用户（UID 65532）能读取配置。
 
 ```yaml
 listen: ":3389"
 routes:
   desktop.example.com: 192.168.1.10:3389
   work.example.com: 192.168.1.11:3389
+log:
+  level: info
 ```
 
-从 [GitHub Releases](https://github.com/4o4E/rdp-sni-router/releases) 下载对应架构的压缩包，解压后修改随包提供的 `config.yaml`，在解压目录启动服务。
+启动服务并查看日志。
+
+```sh
+docker compose up -d
+docker compose logs -f
+```
+
+在 Windows 远程桌面连接（mstsc）中输入 `work.example.com` 即可连接第二台机器，使用目标 Windows 的账号登录。
+
+修改路由或日志级别后，执行以下命令重载配置。已连接的桌面保持在线。
+
+```sh
+docker compose kill --signal HUP rdp-sni-router
+```
+
+## 直接运行 Linux 程序
+
+从 [GitHub Releases](https://github.com/4o4E/rdp-sni-router/releases) 下载对应架构的压缩包，解压后按上例修改随包提供的 `config.yaml`，在解压目录启动服务。
 
 ```sh
 ./rdp-sni-router -config config.yaml
 ```
 
-也可以将配置放在 `config/config.yaml`，确保容器用户有读取权限，用 Docker 启动。挂载整个配置目录，便于重载。
-
-```sh
-docker run -d --name rdp-sni-router \
-  -p 3389:3389/tcp -p 3389:3389/udp \
-  -v "$PWD/config:/etc/rdp-sni-router:ro" \
-  ghcr.io/4o4e/rdp-sni-router:0.0.1
-```
-
-打开 Windows 远程桌面连接（mstsc），输入 `work.example.com` 即可连接第二台机器，无需填写端口。登录使用目标 Windows 的账号。
-
-新增机器时，配置好 DNS，添加一条路由并向服务进程发送 `SIGHUP` 重载配置。Docker 部署可执行 `docker kill --signal=HUP rdp-sni-router`。已连接的桌面保持在线。
+修改路由或日志级别后，向服务进程发送 `SIGHUP` 重载配置。
 
 ## 使用限制
 
@@ -55,13 +70,6 @@ docker run -d --name rdp-sni-router \
 
 普通日志记录来源 IP、路由结果和断开原因。`UDP mapped` 表示入口已匹配到 TCP 连接。要确认桌面正在使用 UDP，请查看 mstsc 连接栏的连接信息。
 
-需要查看握手细节时，在配置中加入以下设置并重载，无需重启服务。
-
-```yaml
-log:
-  level: debug
-```
-
-Debug 日志包含协商参数和初始 RDP Cookie，可能出现用户名。排查结束后将级别改回 `info` 并重载。入口能确认连接是否已转发，登录结果请在 Windows 上查看。
+需要查看握手细节时，将 `log.level` 改为 `debug` 并重载。Debug 日志包含协商参数和初始 RDP Cookie，可能出现用户名。排查结束后将级别改回 `info` 并重载。入口能确认连接是否已转发，登录结果请在 Windows 上查看。
 
 [开发设计](docs/design.md)
