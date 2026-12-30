@@ -1,6 +1,6 @@
 services:
   rdp-sni-router:
-    image: ghcr.io/4o4e/rdp-sni-router:0.0.1
+    image: ghcr.io/4o4e/rdp-sni-router:latest
     restart: unless-stopped
     ports:
       - "3389:3389/tcp"
