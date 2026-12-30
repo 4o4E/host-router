@@ -2,7 +2,7 @@
 
 用一个公网 IP 和标准 3389 端口，按域名连接不同的 Windows 远程桌面，保留原生 UDP 加速。
 
-Linux 原型已通过 FreeRDP 的 NLA 登录和桌面画面测试。Windows 原生 mstsc 登录和 UDP 加速仍待实机验证。
+已用 MsRdpEx 实测同一客户端同时连接 Windows 11 和 Windows Server 2022，包括同一台 Windows Server 上的两个会话。
 
 ## 端口转发
 
@@ -63,12 +63,20 @@ docker compose kill --signal HUP rdp-sni-router
 - **公网仍能探测到 3389。** 入口需要先回应一次 RDP 握手才能看到域名。这能过滤普通 IP 扫描。知道有效域名的人仍可尝试登录，登录验证由目标 Windows 负责。
 - **证书由目标 Windows 提供。** 自签名证书或名称不匹配会触发警告。要消除警告，请为目标机器配置客户端信任且匹配访问域名的证书。
 - **使用 Windows 默认登录方式。** 客户端和目标机器需支持网络级别身份验证（NLA）。
-- **UDP 加速依赖 TCP 主连接。** Windows 先通过 TCP 建立桌面连接，再尝试启用 UDP。入口只转发能与现有连接明确对应的 UDP 流量。
+- **UDP 加速需要同一来源 IP。** TCP 和 UDP 应从同一公网 IP 到达同一个入口实例。多个用户连接同一台 Windows 时，各自使用独立的 UDP 通道。
 - **来源 IP。** Windows 看到的是入口机地址，原始来源 IP 可在入口日志中查询。
+
+## 多台桌面同时使用 UDP
+
+入口优先用 TCP 和 UDP 共同携带的 Correlation ID 匹配连接。客户端缺少这个标识时，同一来源 IP 下的连接按实际后端地址和端口合并计算，包括共用公网 IP 的不同设备。
+
+- **一个候选后端**，直接转发到该后端。
+- **两个候选后端**，需要 RDP-UDP v3。入口将握手首包发给两台，只在一台回复 v3、另一台回复 v2 或 550 毫秒内未回复时选中前者。后续数据只发给选中的机器。
+- **两台都回复 v3、无法区分或候选超过两个**，本次不建立 UDP 映射，TCP 主连接保留。
 
 ## 排查连接问题
 
-普通日志记录来源 IP、路由结果和断开原因。`UDP mapped` 表示入口已匹配到 TCP 连接。要确认桌面正在使用 UDP，请查看 mstsc 连接栏的连接信息。
+普通日志记录来源 IP、路由结果和断开原因。`has_correlation=false` 表示 TCP 握手没有可用的 Correlation ID，仍可使用 UDP。`UDP mapped` 表示入口已经选定 UDP 后端。要确认桌面正在使用 UDP，请查看 mstsc 连接栏的连接信息。
 
 出现 `forwarding loop detected` 表示同一次握手回到了入口，服务已自动中止这次转发。检查日志中 `name` 对应的 `target`，将它改为 Windows 的内网地址和端口，保存后重载配置。
 

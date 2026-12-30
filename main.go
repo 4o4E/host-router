@@ -97,11 +97,9 @@ func (s *server) serveTCP(l net.Listener) error {
 				defer s.activeHellos.Delete(link.random)
 				dst, key := link.backend, link.key
 				defer dst.Close()
-				session := &session{target: (*net.UDPAddr)(dst.RemoteAddr().(*net.TCPAddr)), log: log}
-				if key.id != (correlationID{}) {
-					s.udp.register(key, session)
-					defer s.udp.remove(key, session)
-				}
+				route := &udpRoute{target: (*net.UDPAddr)(dst.RemoteAddr().(*net.TCPAddr)), log: log}
+				s.udp.register(key, route)
+				defer s.udp.remove(key, route)
 				up, down, err := relay(c.(*net.TCPConn), dst)
 				log.Info("closed", "duration", time.Since(start), "sent", up, "received", down, "error", err)
 			}()

@@ -62,19 +62,34 @@ Docker 端口映射或多台路由器互相转发时，同一条连接可能换�
 
 Windows 通过 TCP 主连接发起[多传输协商](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdsod/aa0449fc-9642-4206-90a8-aac72f1b72fd)，随后客户端向 UDP 3389 发起连接。UDP 首包没有目标域名。同一个客户端可以同时打开两台桌面，仅凭来源 IP 无法选路。
 
-**会话关联。** 使用客户端在 [TCP 初始请求](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/18a27ef9-6f9a-4501-b000-94b1fe3c2c10)和 [UDP SYN](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeudp/066f9acf-fd57-4f95-ab3f-334e748bab10) 中携带的 16 字节 Correlation ID 关联两条通道。该字段可选，只用于关联连接。
+### 选择后端
 
-1. TCP 域名命中且后端协商通过后，记录来源 IP、Correlation ID 和本次选定的后端。
-2. UDP SYN 按来源 IP 和 Correlation ID 查找唯一存活的 TCP 连接。首包缺少标识或无法唯一匹配时丢弃。匹配成功后，按客户端和入口两端的 IP、端口记录这条 UDP 流，后续数据报按映射双向透传。丢弃没有映射的后续数据报。
-3. 已建立的 UDP 流跟随原 TCP 连接，重载路由后仍访问原后端。TCP 连接结束时清理关联和对应的 UDP 流。
+入口保持 TLS 透传，Windows 在加密通道内用 [Request ID 和 securityCookie](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpemt/02d833db-5c7c-4c15-a18e-179df6d8a34d) 识别桌面会话。入口只需要选出目标机器。
 
-**验收。** 核对默认 mstsc 在两种握手中是否稳定提供相同标识。用同一公网 IP 同时连接两台 Windows，确认两个桌面均实际启用 UDP、流量到达各自后端。重载、断线重连后复测。单独向 UDP 3389 发送未关联流量，后端应收不到数据。
+1. 后端 TCP 协商通过后，按来源 IP 登记实际后端 IP 和端口。[TCP 初始请求](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/18a27ef9-6f9a-4501-b000-94b1fe3c2c10)携带有效 Correlation ID 时，额外登记该标识。
+2. [UDP SYN](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeudp/066f9acf-fd57-4f95-ab3f-334e748bab10) 优先匹配同一来源 IP 下的 Correlation ID。唯一命中时直接转发，标识冲突时丢弃。没有命中时排除已知 ID 不同的连接。UDP 没有 ID 时考虑该来源的所有活动后端。
+3. 按后端地址和端口去重。只有一个候选时直接转发。两个候选时只比较 v3 握手。其余情况丢弃本次 UDP 请求。
 
-## 原型验证
+### 比较两台后端
 
-在 Linux 上用 Go 1.24 或更新版本运行 `go test -race ./...` 和 `go build -o rdp-sni-router .`。按 [README](../README.md) 启动原型。
+支持校验 cookieHash 的 Windows 版本在校验失败时将版本降为 v2。[不同版本的行为](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeudp/cb93d5bf-25d1-4780-b58b-54c5579902d3)有差异，协商版本只能作为选路线索。
 
-自动测试使用两个模拟后端和真实 TLS 连接，覆盖跨记录的 ClientHello、同源 UDP 分流、路由重载和拒绝路径。实机验收还需用 mstsc 直连和经入口分别登录 Windows 与 Windows Server，对比进入的桌面、证书和 UDP 状态。仅完成 TLS 握手不能证明 NLA 登录成功。
+入口并行发送原始 SYN，核对 [SYN+ACK](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeudp/96eaa81a-ff42-40a2-884c-96b3834db6c8) 的应答序列号和版本。在 550 毫秒内仅一台回复 v3，另一台回复 v2 或读取超时时，复核候选仍有效，沿用选中后端的 UDP socket 回送应答。两台都回复 v3、错误应答或网络错误时结束本次比较。
+
+实测中另一台 Windows 有时保持静默，因此接受读取超时。丢包或响应过慢也可能导致相同现象，超时无法证明目标身份。入口最多同时比较 8 组，比较期间其他连接继续收发。
+
+### 映射与回收
+
+每个客户端 UDP 来源 IP 和端口独享一个后端 socket。后续数据只在这条映射上双向透传。路由重载保留现有映射。
+
+- 精确关联的映射随 TCP 连接关闭。
+- 只确定后端时，入口无法判断属于哪个用户。每条映射独立计时，双向空闲 90 秒后回收。同一来源到该后端的最后一条 TCP 连接关闭时立即清理剩余映射。
+
+## 验证
+
+在 Linux 上用 Go 1.24 或更新版本运行 `go test -race ./...` 和 `go build -o rdp-sni-router .`。按 [README](../README.md) 启动服务。
+
+自动测试覆盖 TLS 透传、精确关联、双后端响应组合、同一后端多用户、断开清理和重载。实机验收用同一客户端按两种顺序连接两台 Windows，再给其中一台增加第二个用户。确认三条 UDP 通道分别双向收发，断开一个窗口后其余通道继续工作。
 
 ## CI 与发布
 

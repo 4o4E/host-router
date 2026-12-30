@@ -44,9 +44,13 @@ func start(t *testing.T, cfg *config) (*server, string) {
 func request(id byte) []byte {
 	b := []byte{3, 0, 0, 0, 0, 0xe0, 0, 0, 0x44, 0x55, 0}
 	b = append(b, []byte("Cookie: mstshash=sample\r\n")...)
-	b = append(b, 1, 8, 8, 0, 11, 0, 0, 0, 6, 0, 36, 0)
-	b = append(b, bytes.Repeat([]byte{id}, 16)...)
-	b = append(b, make([]byte, 16)...)
+	if id == 0 {
+		b = append(b, 1, 0, 8, 0, 11, 0, 0, 0)
+	} else {
+		b = append(b, 1, 8, 8, 0, 11, 0, 0, 0, 6, 0, 36, 0)
+		b = append(b, bytes.Repeat([]byte{id}, 16)...)
+		b = append(b, make([]byte, 16)...)
+	}
 	b[3], b[4] = byte(len(b)), byte(len(b)-5)
 	return b
 }
@@ -179,6 +183,10 @@ func TestSameSourceTwoDesktops(t *testing.T) {
 	expectNoUDP(t, au)
 	datagram(t, ua, au, syn(1))
 	datagram(t, ub, bu, syn(2))
+	// The same port and initial sequence cannot switch correlation IDs.
+	send(t, ua, syn(2))
+	expectNoUDP(t, au)
+	expectNoUDP(t, bu)
 	// A second channel and a retransmitted SYN belong to the same desktop.
 	lossy := dial(t, "udp", addr)
 	second := syn(1)
@@ -280,8 +288,8 @@ func TestConflictingCorrelationIDs(t *testing.T) {
 	router := newUDPRouter(udp)
 	src := udp.LocalAddr().(*net.UDPAddr).AddrPort()
 	key := sessionKey{src.Addr(), correlationID(syn(1)[16:32])}
-	router.register(key, &session{})
-	router.register(key, &session{})
+	router.register(key, &udpRoute{target: udp.LocalAddr().(*net.UDPAddr)})
+	router.register(key, &udpRoute{target: udp.LocalAddr().(*net.UDPAddr)})
 	if _, err := router.route(src, syn(1)); err == nil {
 		t.Fatal("ambiguous session accepted")
 	}
