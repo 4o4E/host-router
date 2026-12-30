@@ -251,7 +251,7 @@ func TestBackendNegotiation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tcp, udp := endpoint(t)
-			_, addr := start(t, &config{Routes: map[string]string{"a.test": tcp.Addr().String()}})
+			s, addr := start(t, &config{Routes: map[string]string{"a.test": tcp.Addr().String()}})
 			client := tls.Client(begin(t, addr, 1), &tls.Config{ServerName: "a.test", InsecureSkipVerify: true})
 			result := make(chan error, 1)
 			go func() { result <- client.Handshake() }()
@@ -268,6 +268,7 @@ func TestBackendNegotiation(t *testing.T) {
 			if err := <-result; !errors.Is(err, io.EOF) {
 				t.Fatalf("expected client disconnect, got %v", err)
 			}
+			waitForCleanup(t, s)
 			send(t, dial(t, "udp", addr), syn(1))
 			expectNoUDP(t, udp)
 		})
@@ -297,5 +298,109 @@ func TestConfig(t *testing.T) {
 	check(t, os.WriteFile(path, []byte("listen: :3389\nroutes:\n  A.test: 127.0.0.1:3389\n  a.test: 127.0.0.2:3389\n"), 0600))
 	if _, err = loadConfig(path); err == nil {
 		t.Fatal("duplicate name accepted")
+	}
+}
+
+// Bound the test even if loop detection regresses. A third accept at the
+// first router already proves it forwarded the returning ClientHello.
+type loopListener struct {
+	net.Listener
+	remaining int
+}
+
+func (l *loopListener) Accept() (net.Conn, error) {
+	if l.remaining == 0 {
+		l.Close()
+		return nil, net.ErrClosed
+	}
+	l.remaining--
+	return l.Listener.Accept()
+}
+
+func waitForCleanup(t *testing.T, s *server) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for {
+		active := false
+		s.activeHellos.Range(func(_, _ any) bool {
+			active = true
+			return false
+		})
+		if !active {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("ClientHello still registered after disconnect")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestForwardingLoop(t *testing.T) {
+	for _, mode := range []string{"self", "two routers"} {
+		t.Run(mode, func(t *testing.T) {
+			tcp, udp := endpoint(t)
+			addr := tcp.Addr().String()
+			target := addr
+			var other *server
+			if mode == "two routers" {
+				other, target = start(t, &config{Routes: map[string]string{"loop.test": addr}})
+			}
+			s := &server{udp: newUDPRouter(udp)}
+			s.apply(&config{Routes: map[string]string{"loop.test": target}})
+			go s.serveTCP(&loopListener{tcp, 3})
+
+			// No Correlation ID, as with clients that only use TCP.
+			c := dial(t, "tcp", addr)
+			send(t, c, []byte{3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 11, 0, 0, 0})
+			expect(t, c, []byte{3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 1, 0, 2, 3, 8, 0, 8, 0, 0, 0})
+			client := tls.Client(&fragmenter{Conn: c}, &tls.Config{ServerName: "loop.test"})
+			if err := client.Handshake(); !errors.Is(err, io.EOF) {
+				t.Fatalf("expected immediate disconnect, got %v", err)
+			}
+			c.Close()
+			if got := s.next.Load(); got != 2 {
+				t.Fatalf("first router accepted %d connections, want original plus one return", got)
+			}
+			waitForCleanup(t, s)
+			if other != nil {
+				if got := other.next.Load(); got != 1 {
+					t.Fatalf("second router accepted %d connections, want one", got)
+				}
+				waitForCleanup(t, other)
+			}
+		})
+	}
+}
+
+func TestSameNameIndependentSessions(t *testing.T) {
+	tmp := httptest.NewTLSServer(nil)
+	cert := tmp.TLS.Certificates[0]
+	tmp.Close()
+	tcp, _ := endpoint(t)
+	_, addr := start(t, &config{Routes: map[string]string{"a.test": tcp.Addr().String()}})
+	first, backend := establish(t, addr, "a.test", 1, tcp, cert)
+	establish(t, addr, "a.test", 2, tcp, cert)
+	send(t, first, []byte("first session"))
+	expect(t, backend, []byte("first session"))
+}
+
+func TestHelloRandomAcrossRecords(t *testing.T) {
+	var want clientRandom
+	for i := range want {
+		want[i] = byte(i)
+	}
+	payload := append([]byte{1, 0, 0, 34, 3, 3}, want[:]...)
+	var records []byte
+	for _, b := range payload {
+		records = append(records, 22, 3, 3, 0, 1, b)
+	}
+	got, err := helloRandom(records)
+	check(t, err)
+	if got != want {
+		t.Fatal("incorrect ClientHello random across record boundaries")
+	}
+	if _, err := helloRandom(records[:len(records)-1]); err == nil {
+		t.Fatal("accepted incomplete ClientHello random")
 	}
 }

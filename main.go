@@ -9,16 +9,18 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 type server struct {
-	cfg   atomic.Pointer[config]
-	level slog.LevelVar
-	next  atomic.Uint64
-	udp   *udpRouter
+	cfg          atomic.Pointer[config]
+	level        slog.LevelVar
+	next         atomic.Uint64
+	udp          *udpRouter
+	activeHellos sync.Map // clientRandom -> struct{}, scoped to this router
 }
 
 func main() {
@@ -86,12 +88,14 @@ func (s *server) serveTCP(l net.Listener) error {
 			go func() {
 				defer c.Close()
 				start := time.Now()
-				dst, key, err := s.connect(c, log)
+				link, err := s.connect(c, log)
 				<-pending
 				if err != nil {
 					log.Info("rejected", "error", err)
 					return
 				}
+				defer s.activeHellos.Delete(link.random)
+				dst, key := link.backend, link.key
 				defer dst.Close()
 				session := &session{target: (*net.UDPAddr)(dst.RemoteAddr().(*net.TCPAddr)), log: log}
 				if key.id != (correlationID{}) {
@@ -108,53 +112,76 @@ func (s *server) serveTCP(l net.Listener) error {
 	}
 }
 
-func (s *server) connect(c net.Conn, log *slog.Logger) (*net.TCPConn, sessionKey, error) {
-	var key sessionKey
+type tunnel struct {
+	backend *net.TCPConn
+	key     sessionKey
+	random  clientRandom
+}
+
+func (s *server) connect(c net.Conn, log *slog.Logger) (*tunnel, error) {
 	deadline := time.Now().Add(10 * time.Second)
 	if err := c.SetDeadline(deadline); err != nil {
-		return nil, key, err
+		return nil, err
 	}
 	raw, err := readX224(c, 0xe0)
 	if err != nil {
-		return nil, key, fmt.Errorf("client X.224: %w", err)
+		return nil, fmt.Errorf("client X.224: %w", err)
 	}
 	req, err := parseRequest(raw)
 	if err != nil {
-		return nil, key, err
+		return nil, err
 	}
 	selected, err := chooseNLA(req.protocols)
 	log.Debug("negotiation", "cookie", req.cookie, "offered", req.protocols, "selected", selected, "flags", capabilities, "correlation", fmt.Sprintf("%x", req.id))
 	if err != nil {
-		return nil, key, err
+		return nil, err
 	}
 	if _, err = c.Write(confirm(raw, selected)); err != nil {
-		return nil, key, err
+		return nil, err
 	}
 	name, hello, err := readHello(c)
 	if err != nil {
-		return nil, key, err
+		return nil, err
 	}
 	target, ok := s.cfg.Load().Routes[name]
 	if !ok {
-		return nil, key, fmt.Errorf("unknown SNI %q", name)
+		return nil, fmt.Errorf("unknown SNI %q", name)
 	}
+	random, err := helloRandom(hello)
+	if err != nil {
+		return nil, err
+	}
+	// A NAT or another router can send this same ClientHello back with
+	// different socket addresses. Claim it before opening the next connection.
+	if _, active := s.activeHellos.LoadOrStore(random, struct{}{}); active {
+		return nil, fmt.Errorf("forwarding loop detected: name=%s target=%s", name, target)
+	}
+	dst, err := dialBackend(c, target, deadline, raw, hello, selected, log)
+	if err != nil {
+		s.activeHellos.Delete(random)
+		return nil, fmt.Errorf("backend %s (%s): %w", name, target, err)
+	}
+	key := sessionKey{c.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap(), req.id}
+	log.Info("forwarding", "name", name, "target", dst.RemoteAddr(), "protocol", selected, "has_correlation", req.id != (correlationID{}))
+	return &tunnel{backend: dst, key: key, random: random}, nil
+}
+
+func dialBackend(c net.Conn, target string, deadline time.Time, raw, hello []byte, selected uint32, log *slog.Logger) (*net.TCPConn, error) {
 	dialer := net.Dialer{Deadline: deadline}
 	conn, err := dialer.Dial("tcp", target)
 	if err != nil {
-		return nil, key, fmt.Errorf("backend %s: %w", name, err)
+		return nil, err
 	}
 	dst := conn.(*net.TCPConn)
 	if err = negotiateBackend(dst, deadline, raw, hello, selected, log); err != nil {
 		dst.Close()
-		return nil, key, fmt.Errorf("backend %s (%s): %w", name, target, err)
+		return nil, err
 	}
 	if err = c.SetDeadline(time.Time{}); err != nil {
 		dst.Close()
-		return nil, key, err
+		return nil, err
 	}
-	key = sessionKey{c.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap(), req.id}
-	log.Info("forwarding", "name", name, "target", dst.RemoteAddr(), "protocol", selected, "has_correlation", req.id != (correlationID{}))
-	return dst, key, nil
+	return dst, nil
 }
 
 func negotiateBackend(dst net.Conn, deadline time.Time, raw, hello []byte, selected uint32, log *slog.Logger) error {

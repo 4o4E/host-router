@@ -70,6 +70,8 @@ docker compose kill --signal HUP rdp-sni-router
 
 普通日志记录来源 IP、路由结果和断开原因。`UDP mapped` 表示入口已匹配到 TCP 连接。要确认桌面正在使用 UDP，请查看 mstsc 连接栏的连接信息。
 
+出现 `forwarding loop detected` 表示同一次握手回到了入口，服务已自动中止这次转发。检查日志中 `name` 对应的 `target`，将它改为 Windows 的内网地址和端口，保存后重载配置。
+
 需要查看握手细节时，将 `log.level` 改为 `debug` 并重载。Debug 日志包含协商参数和初始 RDP Cookie，可能出现用户名。排查结束后将级别改回 `info` 并重载。入口能确认连接是否已转发，登录结果请在 Windows 上查看。
 
 [开发设计](docs/design.md)

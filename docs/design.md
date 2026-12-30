@@ -52,6 +52,12 @@ SNI 是客户端声明的名称，只用于选路。入口无法判断客户端�
 
 协议依据见微软的 [RDP 协商应答](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b2975bdc-6d56-49ee-9c57-f2ff3a0b6817)和[客户端校验规则](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/d4fa5ef0-87c2-4256-b958-d50718a58d0b)。
 
+## 转发回环保护
+
+Docker 端口映射或多台路由器互相转发时，同一条连接可能换一个来源地址回到入口。TLS 透传会保留 ClientHello 的 32 字节随机数，因此每个实例在连接后端前，按这个随机数登记活动连接。相同随机数再次到达时，入口直接断开重复连接并记录域名和目标地址。后端协商失败或会话结束时释放记录。
+
+保护始终启用，配置重载保留活动记录。它能在握手首次返回时阻止继续拨号。正常并发连接各自生成随机数，可共享来源 IP 和域名。
+
 ## UDP 加速
 
 Windows 通过 TCP 主连接发起[多传输协商](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdsod/aa0449fc-9642-4206-90a8-aac72f1b72fd)，随后客户端向 UDP 3389 发起连接。UDP 首包没有目标域名。同一个客户端可以同时打开两台桌面，仅凭来源 IP 无法选路。

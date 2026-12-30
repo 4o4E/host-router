@@ -131,3 +131,25 @@ func readHello(c net.Conn) (string, []byte, error) {
 	}
 	return name, captured.Bytes(), nil
 }
+
+type clientRandom [32]byte
+
+// crypto/tls already validated the ClientHello. Its random follows the
+// 4-byte handshake header and 2-byte version, which may span TLS records.
+func helloRandom(records []byte) (clientRandom, error) {
+	var prefix [4 + 2 + 32]byte
+	filled := 0
+	for len(records) >= 5 {
+		size := int(binary.BigEndian.Uint16(records[3:5]))
+		records = records[5:]
+		if size > len(records) {
+			break
+		}
+		filled += copy(prefix[filled:], records[:size])
+		if filled == len(prefix) {
+			return clientRandom(prefix[6:]), nil
+		}
+		records = records[size:]
+	}
+	return clientRandom{}, errors.New("incomplete ClientHello random")
+}
