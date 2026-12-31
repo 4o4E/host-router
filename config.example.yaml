@@ -5,13 +5,13 @@ rdp:
     desktop.example.com: 192.168.1.10:3389
     work.example.com: 192.168.1.11:3389
 
-# SMB 只监听 TCP。按需取消下面整个配置块的注释。
+# SMB 只监听 TCP。请将访问范围限制在可信内网或 VPN。
 # Compose 示例已映射 TCP 445。直接运行时建议绑定内网 IP。
-# smb:
-#   listen: ":445"
-#   routes:
-#     nas.example.com: 192.168.1.20:445
-#     work.example.com: 192.168.1.11:445
+smb:
+  listen: ":445"
+  routes:
+    nas.example.com: 192.168.1.20:445
+    work.example.com: 192.168.1.11:445
 
 log:
   level: info

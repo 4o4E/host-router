@@ -13,7 +13,7 @@
 
 ## 配置
 
-一个进程可以同时转发 RDP 和 SMB，也可以只保留其中一个配置块。示例文件默认只启用 RDP。下面的双协议配置让 `work.example.com` 同时提供远程桌面和文件共享。
+一个进程可以同时转发 RDP 和 SMB，也可以只保留其中一个配置块。示例文件默认启用 RDP 和 SMB，让 `work.example.com` 同时提供远程桌面和文件共享。
 
 ```yaml
 rdp:
@@ -51,11 +51,11 @@ mkdir -p config
 cp -i config.example.yaml config/config.yaml
 ```
 
-编辑 `config/config.yaml`，确保容器用户（UID 65532）能读取文件。启用 SMB 时，取消配置文件中整个 `smb` 块的注释，容器内保持 `listen: ":445"`。
+编辑 `config/config.yaml`，确保容器用户（UID 65532）能读取文件。将两个协议的域名和后端地址换成自己的，容器内的 SMB 监听地址保持 `listen: ":445"`。
 
 Compose 示例默认映射 TCP/UDP 3389 和 TCP 445。**即使未启用 SMB，Docker 也会占用宿主机 TCP 445。** 默认映射到所有网络接口，请用防火墙限制 SMB 访问来源。
 
-- 只使用 RDP 时，可删除 `445:445/tcp` 映射，避免与宿主机上的 Samba 冲突。
+- 只使用 RDP 时，移除 `smb` 配置块和 `445:445/tcp` 映射，避免与宿主机上的 Samba 冲突。
 - 只使用 SMB 时，移除 `rdp` 配置块和两条 3389 映射。
 
 ```sh

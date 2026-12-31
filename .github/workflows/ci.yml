@@ -30,9 +30,7 @@ jobs:
         run: |
           docker compose config -q
           docker build -f .github/Dockerfile -t host-router:ci dist
-          sed '/^# smb:/,/^$/s/^# //' config.example.yaml > dist/ci.yaml
-          chmod 644 dist/ci.yaml
-          docker run -d --name router-ci -v "$PWD/dist/ci.yaml:/etc/host-router/config.yaml:ro" \
+          docker run -d --name router-ci -v "$PWD/config.example.yaml:/etc/host-router/config.yaml:ro" \
             -p 127.0.0.1:13389:3389 -p 127.0.0.1:14445:445 host-router:ci
           trap 'docker logs router-ci; docker rm -f router-ci' EXIT
           for port in 13389 14445; do
