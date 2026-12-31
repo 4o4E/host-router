@@ -51,7 +51,12 @@ mkdir -p config
 cp -i config.example.yaml config/config.yaml
 ```
 
-编辑 `config/config.yaml`，确保容器用户（UID 65532）能读取文件。启用 SMB 时，取消 `smb` 块和 Compose 中 TCP 445 映射的注释，将映射中的 `192.168.1.5` 换成宿主机的内网 IP，并用防火墙限制来源。容器内保持 `listen: ":445"`。只使用 SMB 时，同时移除 RDP 配置块和两条 3389 映射。
+编辑 `config/config.yaml`，确保容器用户（UID 65532）能读取文件。启用 SMB 时，取消配置文件中整个 `smb` 块的注释，容器内保持 `listen: ":445"`。
+
+Compose 示例默认映射 TCP/UDP 3389 和 TCP 445。**即使未启用 SMB，Docker 也会占用宿主机 TCP 445。** 默认映射到所有网络接口，请用防火墙限制 SMB 访问来源。
+
+- 只使用 RDP 时，可删除 `445:445/tcp` 映射，避免与宿主机上的 Samba 冲突。
+- 只使用 SMB 时，移除 `rdp` 配置块和两条 3389 映射。
 
 ```sh
 docker compose up -d

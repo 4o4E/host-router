@@ -6,7 +6,7 @@ rdp:
     work.example.com: 192.168.1.11:3389
 
 # SMB 只监听 TCP。按需取消下面整个配置块的注释。
-# 使用 Compose 时，同步启用内网端口映射。直接运行时建议绑定内网 IP。
+# Compose 示例已映射 TCP 445。直接运行时建议绑定内网 IP。
 # smb:
 #   listen: ":445"
 #   routes:
