@@ -1,4 +1,4 @@
-module rdp-sni-router
+module host-router
 
 go 1.24.0
 

@@ -87,7 +87,7 @@ Windows 通过 TCP 主连接发起[多传输协商](https://learn.microsoft.com/
 
 ## 验证
 
-在 Linux 上用 Go 1.24 或更新版本运行 `go test -race ./...` 和 `go build -o rdp-sni-router .`。按 [README](../README.md) 启动服务。
+在 Linux 上用 Go 1.24 或更新版本运行 `go test -race ./...` 和 `go build -o host-router .`。按 [README](../README.md) 启动服务。
 
 自动测试覆盖 TLS 透传、精确关联、双后端响应组合、同一后端多用户、断开清理和重载。实机验收用同一客户端按两种顺序连接两台 Windows，再给其中一台增加第二个用户。确认三条 UDP 通道分别双向收发，断开一个窗口后其余通道继续工作。
 

@@ -1,5 +1,5 @@
 .workspace/
-/rdp-sni-router
+/host-router
 /dist/
 /config/
 /config.yaml

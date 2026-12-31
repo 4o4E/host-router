@@ -1,0 +1,7 @@
+# 入口机的内网地址。使用 -smb-prototype -config smb.example.yaml 启动。
+listen: "192.168.1.5:445"
+
+# 两个域名都解析到入口，右侧填写共享服务器的内网地址。
+routes:
+  nas.example.com: 192.168.1.20:445
+  work.example.com: 192.168.1.11:445

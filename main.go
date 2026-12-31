@@ -16,17 +16,19 @@ import (
 )
 
 type server struct {
+	smbPrototype bool
 	cfg          atomic.Pointer[config]
 	level        slog.LevelVar
 	next         atomic.Uint64
 	udp          *udpRouter
-	activeHellos sync.Map // clientRandom -> struct{}, scoped to this router
+	activeHellos sync.Map // active TLS randoms or pending SMB requests
 }
 
 func main() {
 	path := flag.String("config", "config.yaml", "YAML configuration")
-	flag.Parse()
 	s := new(server)
+	flag.BoolVar(&s.smbPrototype, "smb-prototype", false, "test SMB over TCP instead of RDP")
+	flag.Parse()
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: &s.level})))
 	if err := s.run(*path); err != nil {
 		slog.Error("router stopped", "error", err)
@@ -44,19 +46,23 @@ func (s *server) run(path string) error {
 		return err
 	}
 	defer tcp.Close()
-	udp, err := net.ListenUDP("udp", (*net.UDPAddr)(tcp.Addr().(*net.TCPAddr)))
-	if err != nil {
-		return err
+	if !s.smbPrototype {
+		udp, err := net.ListenUDP("udp", (*net.UDPAddr)(tcp.Addr().(*net.TCPAddr)))
+		if err != nil {
+			return err
+		}
+		defer udp.Close()
+		s.udp = newUDPRouter(udp)
 	}
-	defer udp.Close()
-	s.udp = newUDPRouter(udp)
 	s.apply(cfg)
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
 	done := make(chan error, 2)
 	go func() { done <- s.serveTCP(tcp) }()
-	go func() { done <- s.udp.serve() }()
+	if !s.smbPrototype {
+		go func() { done <- s.udp.serve() }()
+	}
 	for {
 		select {
 		case err := <-done:
@@ -94,12 +100,14 @@ func (s *server) serveTCP(l net.Listener) error {
 					log.Info("rejected", "error", err)
 					return
 				}
-				defer s.activeHellos.Delete(link.random)
 				dst, key := link.backend, link.key
 				defer dst.Close()
-				route := &udpRoute{target: (*net.UDPAddr)(dst.RemoteAddr().(*net.TCPAddr)), log: log}
-				s.udp.register(key, route)
-				defer s.udp.remove(key, route)
+				if !s.smbPrototype {
+					defer s.activeHellos.Delete(link.random)
+					route := &udpRoute{target: (*net.UDPAddr)(dst.RemoteAddr().(*net.TCPAddr)), log: log}
+					s.udp.register(key, route)
+					defer s.udp.remove(key, route)
+				}
 				up, down, err := relay(c.(*net.TCPConn), dst)
 				log.Info("closed", "duration", time.Since(start), "sent", up, "received", down, "error", err)
 			}()
@@ -120,6 +128,9 @@ func (s *server) connect(c net.Conn, log *slog.Logger) (*tunnel, error) {
 	deadline := time.Now().Add(10 * time.Second)
 	if err := c.SetDeadline(deadline); err != nil {
 		return nil, err
+	}
+	if s.smbPrototype {
+		return s.connectSMB(c, log, deadline)
 	}
 	raw, err := readX224(c, 0xe0)
 	if err != nil {
