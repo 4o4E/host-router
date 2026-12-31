@@ -59,6 +59,27 @@ docker compose up -d
 docker compose logs -f
 ```
 
+## 多个子域名指向同一台设备
+
+RDP 和 SMB 都可以在 `routes` 里使用通配符。v0.1.0 仅支持精确域名。以 `*.` 开头的域名要加引号。
+
+```yaml
+routes:
+  "*.desktop.example.com": 192.168.1.10:3389
+  "*.dev.desktop.example.com": 192.168.1.20:3389
+  admin.desktop.example.com: 192.168.1.30:3389
+```
+
+| 输入的域名 | 连接到 |
+| --- | --- |
+| `desktop.example.com`、`user.desktop.example.com`、`a.b.user.desktop.example.com` | `192.168.1.10` |
+| `dev.desktop.example.com`、`user.dev.desktop.example.com` | `192.168.1.20` |
+| `admin.desktop.example.com` | `192.168.1.30` |
+
+完整域名优先匹配，其次选择后缀最长的通配规则。`*.desktop.example.com` 包含域名本身和任意层级的子域名，不匹配 `otherdesktop.example.com`。
+
+请确保实际使用的域名都能解析到入口 IP。通配路由不会自动创建 DNS 记录，系统 `hosts` 文件只能逐个列出名称。远程桌面的证书仍由目标 Windows 提供。
+
 ## 直接运行 Linux 程序
 
 从 [GitHub Releases](https://github.com/4o4E/host-router/releases) 下载对应架构的压缩包，解压后按上例修改 `config.yaml`。SMB 建议绑定入口机的内网 IP，例如 `listen: "192.168.1.5:445"`。绑定 445 需要低端口监听权限。

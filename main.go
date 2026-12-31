@@ -163,7 +163,7 @@ func (s *server) connect(c net.Conn, log *slog.Logger, proto protocol) (*tunnel,
 	if err != nil {
 		return nil, err
 	}
-	target, ok := s.cfg.Load().RDP.Routes[name]
+	target, ok := s.cfg.Load().RDP.lookup(name)
 	if !ok {
 		return nil, fmt.Errorf("unknown SNI %q", name)
 	}

@@ -1,4 +1,5 @@
 # 保留需要的协议块，至少启用一个。RDP 同时监听 TCP 和 UDP。
+# 两种协议均可用 "*.desktop.example.com" 匹配该域名本身和任意层级子域名。
 rdp:
   listen: ":3389"
   routes:

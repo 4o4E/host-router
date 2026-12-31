@@ -157,7 +157,7 @@ func (s *server) connectSMB(c net.Conn, log *slog.Logger, deadline time.Time) (*
 	if err != nil {
 		return nil, err
 	}
-	target, ok := s.cfg.Load().SMB.Routes[name]
+	target, ok := s.cfg.Load().SMB.lookup(name)
 	if !ok {
 		return nil, fmt.Errorf("unknown SMB NetName %q", name)
 	}

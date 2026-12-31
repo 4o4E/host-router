@@ -320,6 +320,32 @@ func TestConfig(t *testing.T) {
 	}
 }
 
+func TestWildcardRoutes(t *testing.T) {
+	cfg := listenerConfig{Listen: ":445", Routes: map[string]string{
+		"*.Desktop.test": "pc:445", "*.dev.desktop.test": "dev:445",
+		"admin.dev.desktop.test": "admin:445", "dev.desktop.test": "exact:445",
+		"other.test": "other:445",
+	}}
+	check(t, cfg.validate())
+	for name, want := range map[string]string{
+		"desktop.test": "pc:445", "user.desktop.test": "pc:445", "a.b.user.desktop.test": "pc:445",
+		"dev.desktop.test": "exact:445", "a.b.dev.desktop.test": "dev:445", "admin.dev.desktop.test": "admin:445",
+		"user.admin.dev.desktop.test": "dev:445", "other.test": "other:445", "user.other.test": "",
+		"otherdesktop.test": "", "desktop.test.evil": "", "*.desktop.test": "", ".desktop.test": "", "a..desktop.test": "", "bad/name.desktop.test": "",
+	} {
+		got, ok := cfg.lookup(name)
+		if got != want || ok != (want != "") {
+			t.Errorf("%q got %q, %v, want %q", name, got, ok, want)
+		}
+	}
+	for _, key := range []string{"*", "*.", "*desktop.test", "pc.*.test", "*.*.test", "*..test", "*.127.0.0.1", "*.DESKTOP.TEST"} {
+		bad := listenerConfig{Listen: ":445", Routes: map[string]string{"*.desktop.test": "pc:445", key: "other:445"}}
+		if err := bad.validate(); err == nil {
+			t.Errorf("accepted %q", key)
+		}
+	}
+}
+
 func TestSharedNameAndReload(t *testing.T) {
 	rdp, udp := endpoint(t)
 	smb, _ := endpoint(t)
@@ -330,11 +356,11 @@ func TestSharedNameAndReload(t *testing.T) {
 		text := fmt.Sprintf(`rdp:
   listen: %s
   routes:
-    HOME.test: %s
+    "*.HOME.test": %s
 smb:
   listen: %s
   routes:
-    home.test: %s
+    "*.home.test": %s
 log:
   level: debug
 `, rdp.Addr(), r.Addr(), listen, b.Addr())
@@ -351,12 +377,12 @@ log:
 	tmp := httptest.NewTLSServer(nil)
 	cert := tmp.TLS.Certificates[0]
 	tmp.Close()
-	c, d := establish(t, rdp.Addr().String(), "home.test", 1, desktop, cert)
+	c, d := establish(t, rdp.Addr().String(), "a.USER.home.test", 1, desktop, cert)
 	u := dial(t, "udp", rdp.Addr().String())
 	datagram(t, u, desktopUDP, syn(1))
 	share := func(target *net.TCPListener) (net.Conn, net.Conn) {
 		client := dial(t, "tcp", smb.Addr().String())
-		request := smbRequest("HOME.test")
+		request := smbRequest("a.USER.HOME.test")
 		send(t, client, request)
 		check(t, target.SetDeadline(time.Now().Add(3*time.Second)))
 		backend, err := target.Accept()

@@ -14,8 +14,9 @@ import (
 )
 
 type listenerConfig struct {
-	Listen string
-	Routes map[string]string
+	Listen   string
+	Routes   map[string]string
+	suffixes map[string]string
 }
 
 type config struct {
@@ -63,9 +64,14 @@ func (cfg *listenerConfig) validate() error {
 		return errors.New("listen and routes are required")
 	}
 	routes := make(map[string]string)
+	suffixes := make(map[string]string)
 	for key, target := range cfg.Routes {
-		name := strings.ToLower(key)
-		if name == "" || net.ParseIP(name) != nil || strings.ContainsAny(name, " *:/") || routes[name] != "" {
+		name, wildcard := strings.CutPrefix(strings.ToLower(key), "*.")
+		table := routes
+		if wildcard {
+			table = suffixes
+		}
+		if !validRouteName(name) || table[name] != "" {
 			return fmt.Errorf("invalid or duplicate route %q", name)
 		}
 		host, port, err := net.SplitHostPort(target)
@@ -73,10 +79,37 @@ func (cfg *listenerConfig) validate() error {
 		if err != nil || host == "" || portErr != nil || n == 0 {
 			return fmt.Errorf("invalid target %q", target)
 		}
-		routes[name] = target
+		table[name] = target
 	}
 	cfg.Routes = routes
+	cfg.suffixes = suffixes
 	return nil
+}
+
+func validRouteName(name string) bool {
+	return name != "" && len(name) <= 253 && name[0] != '.' && name[len(name)-1] != '.' &&
+		!strings.Contains(name, "..") && !strings.ContainsAny(name, " *:/\\\t\r\n") && net.ParseIP(name) == nil
+}
+
+// SNI and NetName are already lowercased. A wildcard includes the base
+// name itself. Removing one label at a time gives the longest suffix priority.
+func (cfg *listenerConfig) lookup(name string) (string, bool) {
+	if target, ok := cfg.Routes[name]; ok {
+		return target, true
+	}
+	if len(cfg.suffixes) == 0 || !validRouteName(name) {
+		return "", false
+	}
+	for {
+		if target, ok := cfg.suffixes[name]; ok {
+			return target, true
+		}
+		_, rest, ok := strings.Cut(name, ".")
+		if !ok {
+			return "", false
+		}
+		name = rest
+	}
 }
 
 func (cfg *listenerConfig) address() string {
