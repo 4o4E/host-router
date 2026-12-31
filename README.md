@@ -6,78 +6,81 @@
 | --- | --- | --- |
 | 远程桌面 | `desktop.example.com` | 家里的台式机，TCP/UDP 3389 |
 | 远程桌面 | `work.example.com` | Windows 服务器，TCP/UDP 3389 |
-| 文件共享（内网原型） | `\\nas.example.com\photos` | NAS，TCP 445 |
-| 文件共享（内网原型） | `\\work.example.com\data` | Windows 服务器，TCP 445 |
+| 文件共享（内网或 VPN） | `\\nas.example.com\photos` | NAS，TCP 445 |
+| 文件共享（内网或 VPN） | `\\work.example.com\data` | Windows 服务器，TCP 445 |
 
-在 DNS 中把同一协议的域名指向入口。host-router 从协议握手中读取目标域名，按配置选择内网设备。用户仍用目标设备的账号登录，域名只负责选路。家宽需要能把相应端口转发到入口机。
+在 DNS 中把域名指向客户端能访问的入口 IP。host-router 从 RDP 的 TLS SNI 或 SMB 的 NetName 读取完整域名，按协议分别查找内网地址。登录、证书和文件权限由目标设备管理。家宽远程访问需要有可达的入口，例如端口转发或 VPN。
 
-**默认运行 RDP，保留原生 UDP 加速。** [SMB 原型](#smb-prototype)需要单独启动，仅在可信网络中测试。两个协议可以分别运行一个进程。
+## 配置
 
-## RDP 远程桌面
+一个进程可以同时转发 RDP 和 SMB，也可以只保留其中一个配置块。示例文件默认只启用 RDP。下面的双协议配置让 `work.example.com` 同时提供远程桌面和文件共享。
 
-已用 MsRdpEx 实测同一客户端同时连接 Windows 11 和 Windows Server 2022，包括同一台 Windows Server 上的两个会话。
+```yaml
+rdp:
+  listen: ":3389"
+  routes:
+    desktop.example.com: 192.168.1.10:3389
+    work.example.com: 192.168.1.11:3389
 
-### 端口转发
+smb:
+  listen: ":445"
+  routes:
+    nas.example.com: 192.168.1.20:445
+    work.example.com: 192.168.1.11:445
 
-**请同时开启 TCP 3389 和 UDP 3389 转发。** TCP 用于建立远程桌面主连接。只转发 TCP 时，桌面仍可连接，但无法使用 UDP 加速。
-
-- **路由器或网关**：如果入口机在内网，将公网 TCP 3389 和 UDP 3389 都转发到同一台入口机的 3389 端口。关闭原有直达 Windows 的公网端口映射。
-- **防火墙或安全组**：放行公网到入口机、入口机到目标 Windows 的 TCP 3389 和 UDP 3389。
-- **Docker**：使用端口映射部署时，同时配置 `3389:3389/tcp` 和 `3389:3389/udp`。
-
-### Docker Compose 部署
-
-项目已从 `rdp-sni-router` 更名为 `host-router`，原有 RDP 配置文件可以继续使用。切换时请同步更新服务名、镜像名和容器挂载目录，先停止占用 3389 的旧服务。旧版发布包和镜像保留原名。
-
-以下命令使用新名称。新镜像发布前，在项目根目录使用 Go 1.24 或更新版本和 Docker Buildx 本地构建当前平台的镜像。
-
-```sh
-.github/scripts/build.sh
-docker buildx build --load -f .github/Dockerfile -t ghcr.io/4o4e/host-router:latest dist
+log:
+  level: info
 ```
 
-将 [compose.yaml](https://raw.githubusercontent.com/4o4E/host-router/main/compose.yaml) 和 [config.example.yaml](https://raw.githubusercontent.com/4o4E/host-router/main/config.example.yaml) 下载到同一目录。在该目录执行以下命令，创建首次部署的配置。
+- 每个协议独立设置监听地址和路由。域名忽略大小写，按完整名称匹配。缺少域名、使用 IP 或未命中路由时，入口断开连接。
+- RDP 在同一端口监听 TCP 和 UDP。SMB 只监听 TCP。启用前检查入口机的端口是否空闲，尤其是 NAS 自身可能正在使用 445。
+- **请将 SMB 限制在可信内网或 VPN 内**，避免将 TCP 445 直接暴露到公网。域名只负责选路，转发不会额外加密文件内容。
+
+## 从 v0.0.x 升级
+
+**v0.1.0 调整了配置格式。** 将旧配置顶层的 `listen` 和 `routes` 一起缩进到 `rdp` 下，`log` 保持顶层。试用过 SMB 原型的用户将对应配置放到 `smb` 下，移除原型启动参数。旧格式会在启动时被拒绝。
+
+项目、程序和 Compose 服务从 `rdp-sni-router` 更名为 `host-router`。镜像改用 `ghcr.io/4o4e/host-router`，容器配置目录改为 `/etc/host-router`。升级前备份配置，在旧 Compose 目录停止旧服务，再切换到新版，避免端口冲突。
+
+## Docker Compose 部署
+
+下载 [compose.yaml](https://raw.githubusercontent.com/4o4E/host-router/main/compose.yaml) 和 [config.example.yaml](https://raw.githubusercontent.com/4o4E/host-router/main/config.example.yaml) 到同一目录，首次部署时创建配置。
 
 ```sh
 mkdir -p config
 cp -i config.example.yaml config/config.yaml
 ```
 
-编辑 `config/config.yaml`，将域名和 Windows 内网地址换成自己的。所有域名都要解析到入口 IP。确保容器用户（UID 65532）能读取配置。
-
-```yaml
-listen: ":3389"
-routes:
-  desktop.example.com: 192.168.1.10:3389
-  work.example.com: 192.168.1.11:3389
-log:
-  level: info
-```
-
-启动服务并查看日志。
+编辑 `config/config.yaml`，确保容器用户（UID 65532）能读取文件。启用 SMB 时，取消 `smb` 块和 Compose 中 TCP 445 映射的注释，将映射中的 `192.168.1.5` 换成宿主机的内网 IP，并用防火墙限制来源。容器内保持 `listen: ":445"`。只使用 SMB 时，同时移除 RDP 配置块和两条 3389 映射。
 
 ```sh
 docker compose up -d
 docker compose logs -f
 ```
 
-在 Windows 远程桌面连接（mstsc）中输入 `work.example.com` 即可连接第二台机器，使用目标 Windows 的账号登录。
+## 直接运行 Linux 程序
 
-修改路由或日志级别后，执行以下命令重载配置。已连接的桌面保持在线。
-
-```sh
-docker compose kill --signal HUP host-router
-```
-
-### 直接运行 Linux 程序
-
-从 [GitHub Releases](https://github.com/4o4E/host-router/releases) 下载对应架构的压缩包，解压后按上例修改随包提供的 `config.yaml`，在解压目录启动服务。
+从 [GitHub Releases](https://github.com/4o4E/host-router/releases) 下载对应架构的压缩包，解压后修改 `config.yaml`。SMB 建议直接绑定内网 IP，例如 `listen: "192.168.1.5:445"`。绑定 445 需要低端口监听权限。
 
 ```sh
 ./host-router -config config.yaml
 ```
 
-修改路由或日志级别后，向服务进程发送 `SIGHUP` 重载配置。
+## 热重载
+
+路由或日志级别变化后，向进程发送 `SIGHUP`。Compose 部署使用以下命令。
+
+```sh
+docker compose kill --signal HUP host-router
+```
+
+重载成功后，新连接使用新路由，已连接的桌面和文件共享保持在线。任一协议配置出错时，整份重载被拒绝，原配置继续生效。启停协议或修改监听地址需要重启。修改 Compose 端口映射后执行 `docker compose up -d` 重建容器。
+
+## RDP 远程桌面
+
+将 TCP 和 UDP 3389 同时转发到入口，允许入口访问目标 Windows 的两个端口。仅转发 TCP 时可以连接桌面，但无法使用 UDP 加速。在 mstsc 中输入 `work.example.com`，使用目标 Windows 的账号登录。
+
+已用 MsRdpEx 实测同一客户端同时连接 Windows 11 和 Windows Server 2022，包括同一台 Windows Server 上的两个会话。
 
 ### 使用限制
 
@@ -104,41 +107,26 @@ docker compose kill --signal HUP host-router
 
 需要查看握手细节时，将 `log.level` 改为 `debug` 并重载。Debug 日志包含协商参数和初始 RDP Cookie，可能出现用户名。排查结束后将级别改回 `info` 并重载。入口能确认连接是否已转发，登录结果请在 Windows 上查看。
 
-<a id="smb-prototype"></a>
+## SMB 文件共享
 
-## SMB 文件共享（原型）
+在资源管理器分别打开 `\\nas.example.com\photos` 和 `\\work.example.com\data`，共享名以目标设备的实际配置为准。同一域名下的所有共享都转发到同一台设备。日志中的 `two_stage=true` 表示客户端先询问支持的协议，再发送带域名的协商请求。
 
-使用当前源码构建，旧版 RDP 发布包不含此功能。请在可信内网或 VPN 中测试，避免将 TCP 445 直接暴露到公网。域名转发不会额外加密文件内容。
+### 已验证的场景
 
-例如入口机的内网地址是 `192.168.1.5`，将两个域名都解析到该地址，将包内的 `smb.example.yaml` 或以下配置另存为 `smb.yaml`。将示例地址替换为实际地址，确保入口机的 TCP 445 空闲。
+- Windows 客户端通过同一个入口 IP、两个域名同时访问 Windows 11 25H2 和 Windows Server 2022 的共享。实测既有两阶段协商，也有直接协商。
+- Samba 4.19.5 的 `smbclient` 从同一 IP 并发访问两个域名，分别上传并读回 1 MiB 文件，内容一致。两条连接分别协商到 SMB 3.1.1 和 SMB 3.0.2。
 
-```yaml
-listen: "192.168.1.5:445"
-routes:
-  nas.example.com: 192.168.1.20:445
-  work.example.com: 192.168.1.11:445
-```
-
-在 Linux 项目根目录执行以下命令。使用已构建的原型包时，解压后直接执行第二条命令。绑定 445 需要相应的低端口监听权限。
-
-```sh
-go build -o host-router .
-./host-router -smb-prototype -config smb.yaml
-```
-
-在资源管理器分别打开 `\\nas.example.com\photos` 和 `\\work.example.com\data`，共享名以目标设备的实际配置为准。同一个域名下的所有共享都转发到同一台设备。
-
-**验证范围**：已用 Samba 4.19.5 的 `smbclient` 从同一 IP 并发访问两个不同域名，分别上传并读回 1 MiB 文件。两条连接分别协商到 SMB 3.1.1 和 SMB 3.0.2。尚未验证 Windows 资源管理器、域账号认证和 SMB Multichannel。
+域账号认证和 SMB Multichannel 尚未单独验证。
 
 ### 客户端兼容性
 
-SMB 域名路由需要发起连接的客户端在首次协商中通过 NetName 发送完整域名。仅支持 SMB 3.1.1 仍可能缺少这个字段。
+客户端需要在 SMB 3.1.1 协商请求中通过 NetName 发送完整域名。支持直接协商和[两阶段协商](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/8df1a501-ce4e-4287-8848-5f1d4733e280)。如果客户端先询问是否支持新版 SMB，入口会先应答，再从第二条请求读取域名。两种方式都要求域名命中路由，入口不提供 SMB1 文件访问。
 
-- Windows 10 1903 及以后版本、Windows 11、Windows Server 2022 和 2025 作为客户端时预计具备此能力，尚未实测。
+- Windows 10 1903 及以后版本、Windows 11、Windows Server 2022 和 2025 作为客户端时支持 NetName，具体版本和配置需以实际协商为准。
 - Windows 10 1809 及更早版本、Windows Server 2019 及更早的长期服务版本作为客户端时不会发送 NetName，入口无法按域名区分目标。
 
 以上限制针对访问共享的设备。提供共享的旧版 Windows 或 NAS 能否使用，取决于双方能否协商共同的 SMB 版本，以及后端能否接受该域名。
 
 参考 Microsoft 的 [SMB 协商规范](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/77f696b8-9aa0-4ed1-abb2-c097c0ccb05a)和 [Windows 版本差异](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/a64e55aa-1152-48e4-8206-edd96444e7f7)。
 
-[RDP 开发设计](docs/design.md)
+[开发设计](docs/design.md)

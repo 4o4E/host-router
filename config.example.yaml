@@ -1,11 +1,17 @@
-# 同时监听 TCP 和 UDP。
-listen: ":3389"
+# 保留需要的协议块，至少启用一个。RDP 同时监听 TCP 和 UDP。
+rdp:
+  listen: ":3389"
+  routes:
+    desktop.example.com: 192.168.1.10:3389
+    work.example.com: 192.168.1.11:3389
 
-# 左侧是远程桌面输入的完整域名，右侧是入口机能访问的 Windows 地址。
-routes:
-  desktop.example.com: 192.168.1.10:3389
-  work.example.com: 192.168.1.11:3389
+# SMB 只监听 TCP。按需取消下面整个配置块的注释。
+# 使用 Compose 时，同步启用内网端口映射。直接运行时建议绑定内网 IP。
+# smb:
+#   listen: ":445"
+#   routes:
+#     nas.example.com: 192.168.1.20:445
+#     work.example.com: 192.168.1.11:445
 
 log:
-  # 排查握手时改为 debug 并重载，结束后改回 info。
   level: info

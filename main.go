@@ -16,7 +16,6 @@ import (
 )
 
 type server struct {
-	smbPrototype bool
 	cfg          atomic.Pointer[config]
 	level        slog.LevelVar
 	next         atomic.Uint64
@@ -27,7 +26,6 @@ type server struct {
 func main() {
 	path := flag.String("config", "config.yaml", "YAML configuration")
 	s := new(server)
-	flag.BoolVar(&s.smbPrototype, "smb-prototype", false, "test SMB over TCP instead of RDP")
 	flag.Parse()
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: &s.level})))
 	if err := s.run(*path); err != nil {
@@ -41,60 +39,73 @@ func (s *server) run(path string) error {
 	if err != nil {
 		return err
 	}
-	tcp, err := net.Listen("tcp", cfg.Listen)
-	if err != nil {
-		return err
-	}
-	defer tcp.Close()
-	if !s.smbPrototype {
-		udp, err := net.ListenUDP("udp", (*net.UDPAddr)(tcp.Addr().(*net.TCPAddr)))
+	// Bind all configured sockets before accepting any connections.
+	var rdp, smb net.Listener
+	if cfg.RDP != nil {
+		rdp, err = net.Listen("tcp", cfg.RDP.Listen)
 		if err != nil {
-			return err
+			return fmt.Errorf("rdp: %w", err)
+		}
+		defer rdp.Close()
+		udp, err := net.ListenUDP("udp", (*net.UDPAddr)(rdp.Addr().(*net.TCPAddr)))
+		if err != nil {
+			return fmt.Errorf("rdp: %w", err)
 		}
 		defer udp.Close()
 		s.udp = newUDPRouter(udp)
+	}
+	if cfg.SMB != nil {
+		smb, err = net.Listen("tcp", cfg.SMB.Listen)
+		if err != nil {
+			return fmt.Errorf("smb: %w", err)
+		}
+		defer smb.Close()
 	}
 	s.apply(cfg)
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
-	done := make(chan error, 2)
-	go func() { done <- s.serveTCP(tcp) }()
-	if !s.smbPrototype {
+	done := make(chan error, 3)
+	if rdp != nil {
+		go func() { done <- s.serveTCP(rdp, rdpProtocol) }()
 		go func() { done <- s.udp.serve() }()
+	}
+	if smb != nil {
+		go func() { done <- s.serveTCP(smb, smbProtocol) }()
 	}
 	for {
 		select {
 		case err := <-done:
 			return err
 		case <-hup:
-			next, err := loadConfig(path)
-			switch {
-			case err != nil:
+			if err := s.reload(path); err != nil {
 				slog.Error("reload rejected", "error", err)
-			case next.Listen != cfg.Listen:
-				slog.Error("listen change requires restart")
-			default:
-				s.apply(next)
 			}
 		}
 	}
 }
 
-func (s *server) serveTCP(l net.Listener) error {
+type protocol string
+
+const (
+	rdpProtocol protocol = "rdp"
+	smbProtocol protocol = "smb"
+)
+
+func (s *server) serveTCP(l net.Listener, proto protocol) error {
 	pending := make(chan struct{}, 128)
 	for {
 		c, err := l.Accept()
 		if err != nil {
 			return err
 		}
-		log := slog.With("conn", s.next.Add(1), "source", c.RemoteAddr())
+		log := slog.With("service", proto, "conn", s.next.Add(1), "source", c.RemoteAddr())
 		select {
 		case pending <- struct{}{}:
 			go func() {
 				defer c.Close()
 				start := time.Now()
-				link, err := s.connect(c, log)
+				link, err := s.connect(c, log, proto)
 				<-pending
 				if err != nil {
 					log.Info("rejected", "error", err)
@@ -102,7 +113,7 @@ func (s *server) serveTCP(l net.Listener) error {
 				}
 				dst, key := link.backend, link.key
 				defer dst.Close()
-				if !s.smbPrototype {
+				if proto == rdpProtocol {
 					defer s.activeHellos.Delete(link.random)
 					route := &udpRoute{target: (*net.UDPAddr)(dst.RemoteAddr().(*net.TCPAddr)), log: log}
 					s.udp.register(key, route)
@@ -124,12 +135,12 @@ type tunnel struct {
 	random  clientRandom
 }
 
-func (s *server) connect(c net.Conn, log *slog.Logger) (*tunnel, error) {
+func (s *server) connect(c net.Conn, log *slog.Logger, proto protocol) (*tunnel, error) {
 	deadline := time.Now().Add(10 * time.Second)
 	if err := c.SetDeadline(deadline); err != nil {
 		return nil, err
 	}
-	if s.smbPrototype {
+	if proto == smbProtocol {
 		return s.connectSMB(c, log, deadline)
 	}
 	raw, err := readX224(c, 0xe0)
@@ -152,7 +163,7 @@ func (s *server) connect(c net.Conn, log *slog.Logger) (*tunnel, error) {
 	if err != nil {
 		return nil, err
 	}
-	target, ok := s.cfg.Load().Routes[name]
+	target, ok := s.cfg.Load().RDP.Routes[name]
 	if !ok {
 		return nil, fmt.Errorf("unknown SNI %q", name)
 	}

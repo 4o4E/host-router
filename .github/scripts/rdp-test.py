@@ -53,7 +53,11 @@ def run_test(stack, tmp, router, mode):
 
     remote, local = screen(), screen()
     cfg = tmp / "config.yaml"
-    cfg.write_text("listen: 127.0.0.1:13389\nroutes:\n  localhost: 127.0.0.1:13390\n")
+    cfg.write_text("""rdp:
+  listen: 127.0.0.1:13389
+  routes:
+    localhost: 127.0.0.1:13390
+""")
     start(router, "-config", cfg)
     # A disposable local account for this virtual desktop only.
     password = secrets.token_hex(16)

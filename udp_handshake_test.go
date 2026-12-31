@@ -45,7 +45,7 @@ func TestUDPTwoLiveDesktops(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, a := endpoint(t)
 			_, b := endpoint(t)
-			s, addr := start(t, &config{})
+			s, addr := start(t, &listenerConfig{})
 			u := s.udp
 			key := sessionKey{ip: netip.MustParseAddr("127.0.0.1")}
 			for _, dst := range []*net.UDPConn{a, b} {
@@ -75,7 +75,7 @@ func TestUDPTwoLiveDesktops(t *testing.T) {
 
 func TestUDPNoIDSingle(t *testing.T) {
 	_, a := endpoint(t)
-	s, addr := start(t, &config{})
+	s, addr := start(t, &listenerConfig{})
 	key := sessionKey{ip: netip.MustParseAddr("127.0.0.1")}
 	sess := &udpRoute{target: a.LocalAddr().(*net.UDPAddr), log: slog.Default()}
 	s.udp.register(key, sess)
@@ -91,7 +91,7 @@ func TestUDPV3WithSilentPeer(t *testing.T) {
 	for _, version := range []uint16{udpV3, 2} {
 		_, a := endpoint(t)
 		_, b := endpoint(t)
-		s, addr := start(t, &config{})
+		s, addr := start(t, &listenerConfig{})
 		key := sessionKey{ip: netip.MustParseAddr("127.0.0.1")}
 		for _, dst := range []*net.UDPConn{a, b} {
 			sess := &udpRoute{target: dst.LocalAddr().(*net.UDPAddr), log: slog.Default()}
@@ -128,7 +128,7 @@ func TestUDPComparisonRejectsStaleOrInvalidReply(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			_, a := endpoint(t)
 			_, b := endpoint(t)
-			s, addr := start(t, &config{})
+			s, addr := start(t, &listenerConfig{})
 			u := s.udp
 			key := sessionKey{ip: netip.MustParseAddr("127.0.0.1")}
 			first := &udpRoute{target: a.LocalAddr().(*net.UDPAddr)}

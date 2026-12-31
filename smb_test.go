@@ -40,7 +40,10 @@ func smbRequest(name string) []byte {
 
 func TestSMBNegotiate(t *testing.T) {
 	frame := smbRequest("NAS.Example.com")
-	got, name, err := readSMB(iotest.OneByteReader(bytes.NewReader(frame)))
+	_, got, name, err := readSMB(struct {
+		io.Reader
+		io.Writer
+	}{iotest.OneByteReader(bytes.NewReader(frame)), io.Discard})
 	check(t, err)
 	if name != "nas.example.com" || !bytes.Equal(got, frame) {
 		t.Fatal(name)
@@ -65,9 +68,9 @@ func TestSMBNegotiate(t *testing.T) {
 func TestSMBTunnel(t *testing.T) {
 	front, _ := endpoint(t)
 	back, _ := endpoint(t)
-	s := &server{smbPrototype: true}
-	s.apply(&config{Routes: map[string]string{"nas.test": back.Addr().String(), "loop.test": front.Addr().String()}})
-	go s.serveTCP(front)
+	s := new(server)
+	s.apply(&config{SMB: &listenerConfig{Routes: map[string]string{"nas.test": back.Addr().String(), "loop.test": front.Addr().String()}}})
+	go s.serveTCP(front, smbProtocol)
 	deadline := time.Now().Add(3 * time.Second)
 	check(t, back.SetDeadline(deadline))
 	dial := func(name string) net.Conn {
@@ -103,5 +106,73 @@ func TestSMBTunnel(t *testing.T) {
 	check(t, err)
 	if !bytes.Equal(buf, want) {
 		t.Fatal("changed response")
+	}
+}
+
+func TestSMBTwoStage(t *testing.T) {
+	dialects := "\x02NT LM 0.12\x00\x02SMB 2.002\x00\x02SMB 2.???\x00"
+	first := make([]byte, 4+35)
+	first[3] = 69
+	copy(first[4:], "\xffSMB\x72")
+	first[37] = byte(len(dialects))
+	first = append(first, dialects...)
+	for label, edit := range map[string]func([]byte){
+		"older only":    func(p []byte) { p[len(p)-2] = '2' },
+		"other command": func(p []byte) { p[4] = 0x73 },
+		"bad length":    func(p []byte) { p[33]-- },
+		"unterminated":  func(p []byte) { p[len(p)-1] = 1 },
+	} {
+		p := bytes.Clone(first[4:])
+		edit(p)
+		if offersSMB2Wildcard(p) {
+			t.Errorf("accepted %s", label)
+		}
+	}
+	front, _ := endpoint(t)
+	back, _ := endpoint(t)
+	s := new(server)
+	s.apply(&config{SMB: &listenerConfig{Routes: map[string]string{"nas.test": back.Addr().String()}}})
+	go s.serveTCP(front, smbProtocol)
+	deadline := time.Now().Add(3 * time.Second)
+	check(t, back.SetDeadline(deadline))
+	c, err := net.Dial("tcp", front.Addr().String())
+	check(t, err)
+	defer c.Close()
+	check(t, c.SetDeadline(deadline))
+	_, err = c.Write(first)
+	check(t, err)
+	reply, err := readSMBFrame(c)
+	check(t, err)
+	if len(reply) != 132 || binary.LittleEndian.Uint16(reply[72:]) != 0x02ff {
+		t.Fatal("expected wildcard")
+	}
+	second := smbRequest("nas.test")
+	second[4+24] = 1
+	_, err = c.Write(second)
+	check(t, err)
+	dst, err := back.Accept()
+	check(t, err)
+	defer dst.Close()
+	check(t, dst.SetDeadline(deadline))
+	got, err := readSMBFrame(dst)
+	check(t, err)
+	if !bytes.Equal(got, first) {
+		t.Fatal("changed first request")
+	}
+	_, err = dst.Write(reply)
+	check(t, err)
+	got, err = readSMBFrame(dst)
+	check(t, err)
+	if !bytes.Equal(got, second) {
+		t.Fatal("changed second request")
+	}
+	binary.LittleEndian.PutUint16(reply[72:], 0x0311)
+	reply[4+24] = 1
+	_, err = dst.Write(reply)
+	check(t, err)
+	got, err = readSMBFrame(c)
+	check(t, err)
+	if !bytes.Equal(got, reply) {
+		t.Fatal("expected final response only")
 	}
 }

@@ -45,7 +45,7 @@ func TestSharedBackend(t *testing.T) {
 	cert := tmp.TLS.Certificates[0]
 	tmp.Close()
 	tcp, udp := endpoint(t)
-	s, addr := start(t, &config{Routes: map[string]string{"win.test": tcp.Addr().String()}})
+	s, addr := start(t, &listenerConfig{Routes: map[string]string{"win.test": tcp.Addr().String()}})
 	a, ar := establish(t, addr, "win.test", 0, tcp, cert)
 	ua, ub := dial(t, "udp", addr), dial(t, "udp", addr)
 	p := clientSyn(1)
@@ -94,7 +94,7 @@ func TestSharedIdle(t *testing.T) {
 	cert := tmp.TLS.Certificates[0]
 	tmp.Close()
 	tcp, udp := endpoint(t)
-	s, addr := start(t, &config{Routes: map[string]string{"win.test": tcp.Addr().String()}})
+	s, addr := start(t, &listenerConfig{Routes: map[string]string{"win.test": tcp.Addr().String()}})
 	s.udp.mu.Lock()
 	s.udp.idle = 240 * time.Millisecond
 	s.udp.mu.Unlock()
@@ -121,7 +121,7 @@ func TestSharedWithDifferentBackend(t *testing.T) {
 	tmp.Close()
 	tcp, udp := endpoint(t)
 	other, otherUDP := endpoint(t)
-	_, addr := start(t, &config{Routes: map[string]string{"win.test": tcp.Addr().String(), "pc.test": other.Addr().String()}})
+	_, addr := start(t, &listenerConfig{Routes: map[string]string{"win.test": tcp.Addr().String(), "pc.test": other.Addr().String()}})
 	establish(t, addr, "win.test", 0, tcp, cert)
 	establish(t, addr, "win.test", 0, tcp, cert)
 	establish(t, addr, "pc.test", 0, other, cert)
@@ -142,7 +142,7 @@ func TestUDPCandidates(t *testing.T) {
 	a, au := endpoint(t)
 	b, bu := endpoint(t)
 	d, du := endpoint(t)
-	_, addr := start(t, &config{Routes: map[string]string{"a.test": a.Addr().String(), "b.test": b.Addr().String(), "d.test": d.Addr().String()}})
+	_, addr := start(t, &listenerConfig{Routes: map[string]string{"a.test": a.Addr().String(), "b.test": b.Addr().String(), "d.test": d.Addr().String()}})
 	establish(t, addr, "a.test", 1, a, cert)
 	establish(t, addr, "b.test", 0, b, cert)
 	establish(t, addr, "d.test", 0, d, cert)

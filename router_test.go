@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http/httptest"
@@ -32,11 +33,11 @@ func endpoint(t *testing.T) (*net.TCPListener, *net.UDPConn) {
 	return tcp, udp
 }
 
-func start(t *testing.T, cfg *config) (*server, string) {
+func start(t *testing.T, cfg *listenerConfig) (*server, string) {
 	tcp, udp := endpoint(t)
 	s := &server{udp: newUDPRouter(udp)}
-	s.apply(cfg)
-	go s.serveTCP(tcp)
+	s.apply(&config{RDP: cfg})
+	go s.serveTCP(tcp, rdpProtocol)
 	go s.udp.serve()
 	return s, tcp.Addr().String()
 }
@@ -172,7 +173,7 @@ func TestSameSourceTwoDesktops(t *testing.T) {
 	tmp.Close()
 	a, au := endpoint(t)
 	b, bu := endpoint(t)
-	s, addr := start(t, &config{Routes: map[string]string{"a.test": a.Addr().String(), "b.test": b.Addr().String()}})
+	s, addr := start(t, &listenerConfig{Routes: map[string]string{"a.test": a.Addr().String(), "b.test": b.Addr().String()}})
 	c, d := establish(t, addr, "A.test", 1, a, cert)
 	establish(t, addr, "b.test", 2, b, cert)
 	ua, ub := dial(t, "udp", addr), dial(t, "udp", addr)
@@ -193,7 +194,7 @@ func TestSameSourceTwoDesktops(t *testing.T) {
 	second[6] |= 0x02
 	datagram(t, lossy, au, second)
 	datagram(t, ua, au, syn(1))
-	s.apply(&config{Routes: map[string]string{"a.test": b.Addr().String()}})
+	s.apply(&config{RDP: &listenerConfig{Routes: map[string]string{"a.test": b.Addr().String()}}})
 	datagram(t, ua, au, []byte("original A"))
 	datagram(t, ub, bu, []byte("original B"))
 	send(t, c, []byte("still A"))
@@ -223,7 +224,7 @@ func TestSameSourceTwoDesktops(t *testing.T) {
 
 func TestRejectBeforeBackend(t *testing.T) {
 	tcp, udp := endpoint(t)
-	_, addr := start(t, &config{Routes: map[string]string{"a.test": tcp.Addr().String()}})
+	_, addr := start(t, &listenerConfig{Routes: map[string]string{"a.test": tcp.Addr().String()}})
 	for _, name := range []string{"127.0.0.1", "unknown.test", ""} {
 		c := tls.Client(begin(t, addr, 1), &tls.Config{ServerName: name, InsecureSkipVerify: true})
 		if err := c.Handshake(); !errors.Is(err, io.EOF) {
@@ -259,7 +260,7 @@ func TestBackendNegotiation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tcp, udp := endpoint(t)
-			s, addr := start(t, &config{Routes: map[string]string{"a.test": tcp.Addr().String()}})
+			s, addr := start(t, &listenerConfig{Routes: map[string]string{"a.test": tcp.Addr().String()}})
 			client := tls.Client(begin(t, addr, 1), &tls.Config{ServerName: "a.test", InsecureSkipVerify: true})
 			result := make(chan error, 1)
 			go func() { result <- client.Handshake() }()
@@ -297,16 +298,90 @@ func TestConflictingCorrelationIDs(t *testing.T) {
 
 func TestConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	check(t, os.WriteFile(path, []byte("listen: :3389\nroutes:\n  A.test: 127.0.0.1:3389\nlog:\n  level: debug\n"), 0600))
+	for _, bad := range []string{
+		"listen: :3389\nroutes: {a.test: '127.0.0.1:3389'}",
+		"log: {level: info}",
+		"rdp: {listen: ':3389', routes: {A.test: '127.0.0.1:3389', a.test: '127.0.0.2:3389'}}",
+		"smb: {listen: ':445', routes: {nas.test: '127.0.0.1:0'}}",
+		"smb: {listen: ':445', routes: {}}",
+	} {
+		check(t, os.WriteFile(path, []byte(bad), 0600))
+		if _, err := loadConfig(path); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+	for _, proto := range []string{"rdp", "smb"} {
+		check(t, os.WriteFile(path, []byte(proto+": {listen: ':1234', routes: {a.test: '127.0.0.1:5678'}}"), 0600))
+		cfg, err := loadConfig(path)
+		check(t, err)
+		if (cfg.RDP != nil) != (proto == "rdp") || (cfg.SMB != nil) != (proto == "smb") {
+			t.Fatal(cfg)
+		}
+	}
+}
+
+func TestSharedNameAndReload(t *testing.T) {
+	rdp, udp := endpoint(t)
+	smb, _ := endpoint(t)
+	desktop, desktopUDP := endpoint(t)
+	nas, _ := endpoint(t)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	write := func(r, b net.Listener, listen string) {
+		text := fmt.Sprintf(`rdp:
+  listen: %s
+  routes:
+    HOME.test: %s
+smb:
+  listen: %s
+  routes:
+    home.test: %s
+log:
+  level: debug
+`, rdp.Addr(), r.Addr(), listen, b.Addr())
+		check(t, os.WriteFile(path, []byte(text), 0600))
+	}
+	write(desktop, nas, smb.Addr().String())
 	cfg, err := loadConfig(path)
 	check(t, err)
-	if cfg.Routes["a.test"] == "" || cfg.Log.Level != "debug" {
-		t.Fatal(cfg)
+	s := &server{udp: newUDPRouter(udp)}
+	s.apply(cfg)
+	go s.serveTCP(rdp, rdpProtocol)
+	go s.serveTCP(smb, smbProtocol)
+	go s.udp.serve()
+	tmp := httptest.NewTLSServer(nil)
+	cert := tmp.TLS.Certificates[0]
+	tmp.Close()
+	c, d := establish(t, rdp.Addr().String(), "home.test", 1, desktop, cert)
+	u := dial(t, "udp", rdp.Addr().String())
+	datagram(t, u, desktopUDP, syn(1))
+	share := func(target *net.TCPListener) (net.Conn, net.Conn) {
+		client := dial(t, "tcp", smb.Addr().String())
+		request := smbRequest("HOME.test")
+		send(t, client, request)
+		check(t, target.SetDeadline(time.Now().Add(3*time.Second)))
+		backend, err := target.Accept()
+		check(t, err)
+		t.Cleanup(func() { backend.Close() })
+		check(t, backend.SetDeadline(time.Now().Add(3*time.Second)))
+		expect(t, backend, request)
+		send(t, backend, []byte("data"))
+		expect(t, client, []byte("data"))
+		return client, backend
 	}
-	check(t, os.WriteFile(path, []byte("listen: :3389\nroutes:\n  A.test: 127.0.0.1:3389\n  a.test: 127.0.0.2:3389\n"), 0600))
-	if _, err = loadConfig(path); err == nil {
-		t.Fatal("duplicate name accepted")
+	f, g := share(nas)
+	write(nas, desktop, ":1234")
+	if err := s.reload(path); err == nil || s.cfg.Load() != cfg {
+		t.Fatal("changed listener accepted")
 	}
+	write(nas, desktop, smb.Addr().String())
+	check(t, s.reload(path))
+	establish(t, rdp.Addr().String(), "home.test", 2, nas, cert)
+	share(desktop)
+	send(t, c, []byte("desktop"))
+	expect(t, d, []byte("desktop"))
+	send(t, f, []byte("share"))
+	expect(t, g, []byte("share"))
+	datagram(t, u, desktopUDP, []byte("original UDP"))
 }
 
 // Bound the test even if loop detection regresses. A third accept at the
@@ -352,11 +427,11 @@ func TestForwardingLoop(t *testing.T) {
 			target := addr
 			var other *server
 			if mode == "two routers" {
-				other, target = start(t, &config{Routes: map[string]string{"loop.test": addr}})
+				other, target = start(t, &listenerConfig{Routes: map[string]string{"loop.test": addr}})
 			}
 			s := &server{udp: newUDPRouter(udp)}
-			s.apply(&config{Routes: map[string]string{"loop.test": target}})
-			go s.serveTCP(&loopListener{tcp, 3})
+			s.apply(&config{RDP: &listenerConfig{Routes: map[string]string{"loop.test": target}}})
+			go s.serveTCP(&loopListener{tcp, 3}, rdpProtocol)
 
 			// No Correlation ID, as with clients that only use TCP.
 			c := dial(t, "tcp", addr)
@@ -386,7 +461,7 @@ func TestSameNameIndependentSessions(t *testing.T) {
 	cert := tmp.TLS.Certificates[0]
 	tmp.Close()
 	tcp, _ := endpoint(t)
-	_, addr := start(t, &config{Routes: map[string]string{"a.test": tcp.Addr().String()}})
+	_, addr := start(t, &listenerConfig{Routes: map[string]string{"a.test": tcp.Addr().String()}})
 	first, backend := establish(t, addr, "a.test", 1, tcp, cert)
 	establish(t, addr, "a.test", 2, tcp, cert)
 	send(t, first, []byte("first session"))
