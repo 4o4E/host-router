@@ -12,6 +12,10 @@ Direct TCP 的长度前缀后是协商消息。入口在 SMB 3.1.1 请求的协�
 
 只在等待后端响应时登记完整协商请求，避免回环反复拨号。相同的并发协商请求会被拒绝，收到响应头后释放记录。入口透传后续认证和文件数据，不处理 SMB1 文件操作。
 
+日志中的 `two_stage=true` 表示客户端先发起多协议协商，入口从第二条请求中读取 NetName。`two_stage=false` 表示客户端直接发送 SMB2 NEGOTIATE。
+
+参考 Microsoft 的 [SMB 协商规范](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/77f696b8-9aa0-4ed1-abb2-c097c0ccb05a)、[Windows 版本差异](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/a64e55aa-1152-48e4-8206-edd96444e7f7)和[多协议协商示例](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/8df1a501-ce4e-4287-8848-5f1d4733e280)。
+
 ## RDP 远程桌面
 
 同一个公网 IP 同时监听 TCP 和 UDP 3389。TCP 按完整域名选择 Windows，UDP 加速通道沿用该连接的目标。用户用原生客户端输入域名，目标机继续负责证书、NLA 和桌面会话。无有效域名的连接在入口结束，后端收到的连接数应为零。
@@ -49,18 +53,18 @@ SNI 是客户端声明的名称，只用于选路。入口无法判断客户端�
 
 ## 安全协议与兼容性
 
-首版以 Windows 自带的 mstsc 连接默认开启 NLA 的 Windows 和 Windows Server 为基准。客户端声明支持的协议集合，入口只从中选择以下模式。
+以 Windows 自带的 mstsc 连接默认开启 NLA 的 Windows 和 Windows Server 为基准。客户端声明支持的协议集合，入口只从中选择以下模式。
 
 | 协议 | 登录行为 |
 |---|---|
 | HYBRID | 通过 CredSSP 完成 NLA，在建立桌面会话前验证身份 |
 | HYBRID_EX | 在 HYBRID 基础上，服务端提前返回用户是否有权访问桌面的结果 |
 
-协议选择与域名路由分开，便于以后扩展。客户端可以同时声明 SSL，但首版只接受 NLA 协商结果。仅支持 SSL 或传统 RDP 安全层的连接在入口结束。
+协议选择与域名路由分开，便于以后扩展。客户端可以同时声明 SSL，但入口只接受 NLA 协商结果。仅支持 SSL 或传统 RDP 安全层的连接在入口结束。
 
 **保留原始请求。** Windows 会在后续握手中回传客户端声明的协议集合。客户端会校验该集合，改写成单一协议可能导致认证后断开。入口将原始请求交给后端，检查实际选中的协议与代答一致，并核对代答中声明的能力。后端拒绝或结果不兼容时关闭两端连接。
 
-**代答策略。** 原型优先选择 HYBRID_EX，其次为 HYBRID。入口声明扩展客户端数据和图形管线两项能力，后端应至少支持这两项。同一客户端请求若在不同后端得到互不兼容的应答，入口在看到域名前无法区分它们，需要明确可共用入口的后端范围。
+**代答策略。** 入口优先选择 HYBRID_EX，其次为 HYBRID。入口声明扩展客户端数据和图形管线两项能力，后端应至少支持这两项。同一客户端请求若在不同后端得到互不兼容的应答，入口在看到域名前无法区分它们，需要明确可共用入口的后端范围。
 
 协议依据见微软的 [RDP 协商应答](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b2975bdc-6d56-49ee-9c57-f2ff3a0b6817)和[客户端校验规则](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/d4fa5ef0-87c2-4256-b958-d50718a58d0b)。
 
@@ -82,6 +86,8 @@ Windows 通过 TCP 主连接发起[多传输协商](https://learn.microsoft.com/
 2. [UDP SYN](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeudp/066f9acf-fd57-4f95-ab3f-334e748bab10) 优先匹配同一来源 IP 下的 Correlation ID。唯一命中时直接转发，标识冲突时丢弃。没有命中时排除已知 ID 不同的连接。UDP 没有 ID 时考虑该来源的所有活动后端。
 3. 按后端地址和端口去重。只有一个候选时直接转发。两个候选时只比较 v3 握手。其余情况丢弃本次 UDP 请求。
 
+日志中的 `has_correlation=false` 表示 TCP 握手没有可用的 Correlation ID，仍可使用 UDP。`UDP mapped` 表示入口已经选定 UDP 后端，实际加速状态以 mstsc 连接信息为准。
+
 ### 比较两台后端
 
 支持校验 cookieHash 的 Windows 版本在校验失败时将版本降为 v2。[不同版本的行为](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpeudp/cb93d5bf-25d1-4780-b58b-54c5579902d3)有差异，协商版本只能作为选路线索。
@@ -102,6 +108,14 @@ Windows 通过 TCP 主连接发起[多传输协商](https://learn.microsoft.com/
 在 Linux 上用 Go 1.24 或更新版本运行 `go test -race ./...` 和 `go build -o host-router .`。按 [README](../README.md) 启动服务。
 
 自动测试覆盖 SMB 直接协商和两阶段协商、双协议同名路由与热重载、TLS 透传、精确关联、双后端响应组合、同一后端多用户、断开清理和重载。实机验收用同一客户端按两种顺序连接两台 Windows，再给其中一台增加第二个用户。确认三条 UDP 通道分别双向收发，断开一个窗口后其余通道继续工作。
+
+### 实机与集成测试记录
+
+- RDP 使用 MsRdpEx 从同一客户端同时连接 Windows 11 和 Windows Server 2022，包括同一台 Windows Server 上的两个会话。三个 UDP 通道均双向收发，关闭其中一个会话后其余通道仍可用。
+- Windows 客户端通过同一入口 IP 和两个域名，同时访问 Windows 11 25H2 和 Windows Server 2022 的共享。日志记录到两阶段协商和直接协商。
+- Samba 4.19.5 的 `smbclient` 从同一 IP 并发访问两个域名，分别上传并读回 1 MiB 文件，内容一致。两条连接分别协商到 SMB 3.1.1 和 SMB 3.0.2。
+
+域账号认证和 SMB Multichannel 尚未单独验证。
 
 ## CI 与发布
 
